@@ -21,7 +21,7 @@ export default defineConfig({
         id: "/",
         name: "Word by Word — Daily Vocabulary",
         short_name: "Word by Word",
-        description: "Learn two practical English words each day.",
+        description: "Learn three practical English words each day, with morning, afternoon, evening, and night-quiz sessions.",
         theme_color: "#315845",
         background_color: "#f5f4ed",
         display: "standalone",

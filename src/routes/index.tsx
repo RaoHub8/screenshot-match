@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight, BookOpen, Check, ChevronDown, Flame, Headphones,
   History, Leaf, LockKeyhole, Moon, Search, Settings2, Sparkles, Sun, Volume2, X,
@@ -14,12 +14,13 @@ import {
 } from "@/components/ui/dialog";
 import {
   buildDailyQuiz, getLocalDateKey, getScheduleAccess, getWordsForDate,
-  vocabulary, type QuizQuestion, type VocabularyWord,
+  vocabulary, type DailyWordIds, type QuizQuestion, type VocabularyWord,
 } from "@/lib/vocabulary";
 import { registerVocabularyPwa } from "@/lib/register-pwa";
 import deskImage from "@/assets/vocabulary-desk.jpg";
 
-const storageKey = "word-by-word:progress:v1";
+const storageKey = "word-by-word:progress:v2";
+const legacyStorageKey = "word-by-word:progress:v1";
 const navigation = [
   { id: "study", label: "Today's words", icon: BookOpen },
   { id: "quiz", label: "Night review", icon: Moon },
@@ -27,18 +28,37 @@ const navigation = [
 ] as const;
 
 type Page = (typeof navigation)[number]["id"];
+type StudySlot = "morning" | "afternoon" | "evening";
 type DailyAttempt = { id: string; date: string; score: number; total: number; wordIds: string[] };
-type ProgressStore = { previewMode: boolean; learnedIds: string[]; attempts: DailyAttempt[] };
+type ProgressStore = {
+  previewMode: boolean;
+  learnedIds: string[];
+  attempts: DailyAttempt[];
+  appearanceCounts: Record<string, number>;
+  dailyPlans: Record<string, DailyWordIds>;
+  countedSlots: Record<string, string[]>;
+  remindersEnabled: boolean;
+  lastNotifiedSlot: Record<string, boolean>;
+};
 type QuizAnswer = { selected: string; correct: boolean };
-const emptyStore: ProgressStore = { previewMode: false, learnedIds: [], attempts: [] };
+const emptyStore: ProgressStore = {
+  previewMode: false, learnedIds: [], attempts: [], appearanceCounts: {},
+  dailyPlans: {}, countedSlots: {}, remindersEnabled: false, lastNotifiedSlot: {},
+};
+const studySlots: Record<StudySlot, { label: string; time: string; minute: number }> = {
+  morning: { label: "Morning word", time: "8:00 AM", minute: 480 },
+  afternoon: { label: "Afternoon word", time: "2:00 PM", minute: 840 },
+  evening: { label: "Evening word", time: "7:30 PM", minute: 1170 },
+};
+const quizMinute = 1260;
 
 export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
       { title: "Word by Word — Daily English Vocabulary" },
-      { name: "description", content: "Learn two useful English words each day, then revisit them in a thoughtful evening quiz." },
+      { name: "description", content: "Learn three useful English words each day, then revisit them in a thoughtful night quiz." },
       { property: "og:title", content: "Word by Word — Daily English Vocabulary" },
-      { property: "og:description", content: "Two useful English words, one easy-to-keep daily habit." },
+      { property: "og:description", content: "Three useful English words, one easy-to-keep daily habit." },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
     ],
@@ -48,18 +68,69 @@ export const Route = createFileRoute("/")({
 
 function getStoredProgress(): ProgressStore {
   try {
-    const stored = window.localStorage.getItem(storageKey);
+    const stored = window.localStorage.getItem(storageKey) ?? window.localStorage.getItem(legacyStorageKey);
     if (!stored) return emptyStore;
     const parsed: unknown = JSON.parse(stored);
     if (!parsed || typeof parsed !== "object") return emptyStore;
-    const value = parsed as Partial<ProgressStore>;
+    const value = parsed as Record<string, unknown>;
     return {
-      previewMode: value.previewMode === true,
-      learnedIds: Array.isArray(value.learnedIds) ? value.learnedIds.filter((id): id is string => typeof id === "string") : [],
-      attempts: Array.isArray(value.attempts) ? value.attempts.filter(isDailyAttempt) : [],
+      previewMode: value["previewMode"] === true,
+      learnedIds: Array.isArray(value["learnedIds"]) ? value["learnedIds"].filter((id): id is string => typeof id === "string") : [],
+      attempts: Array.isArray(value["attempts"]) ? value["attempts"].filter(isDailyAttempt) : [],
+      appearanceCounts: readNumberRecord(value["appearanceCounts"]),
+      dailyPlans: readDailyPlans(value["dailyPlans"]),
+      countedSlots: readStringArrayRecord(value["countedSlots"]),
+      remindersEnabled: value["remindersEnabled"] === true,
+      lastNotifiedSlot: readBooleanRecord(value["lastNotifiedSlot"]),
     };
   } catch {
     return emptyStore;
+  }
+}
+
+function readNumberRecord(value: unknown): Record<string, number> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, number] =>
+    typeof entry[1] === "number" && Number.isFinite(entry[1]) && entry[1] >= 0,
+  ));
+}
+
+function isDailyWordIds(value: unknown): value is DailyWordIds {
+  if (!Array.isArray(value) || value.length !== 3 ||
+    typeof value[0] !== "string" || typeof value[1] !== "string" || typeof value[2] !== "string") return false;
+  const first = vocabulary.find((word) => word.id === value[0]);
+  const second = vocabulary.find((word) => word.id === value[1]);
+  const third = vocabulary.find((word) => word.id === value[2]);
+  return Boolean(first && second && third &&
+    new Set([first.word[0]?.toLocaleLowerCase(), second.word[0]?.toLocaleLowerCase(), third.word[0]?.toLocaleLowerCase()]).size === 3);
+}
+
+function readDailyPlans(value: unknown): Record<string, DailyWordIds> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, DailyWordIds] => isDailyWordIds(entry[1])));
+}
+
+function readStringArrayRecord(value: unknown): Record<string, string[]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry) => Array.isArray(entry[1]))
+    .map(([key, items]) => [key, (items as unknown[]).filter((item): item is string => typeof item === "string")]));
+}
+
+function readBooleanRecord(value: unknown): Record<string, boolean> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, boolean] => typeof entry[1] === "boolean"));
+}
+
+function persistProgressPatch(patch: Partial<ProgressStore>) {
+  try {
+    const stored = window.localStorage.getItem(storageKey);
+    const parsed: unknown = stored ? JSON.parse(stored) : {};
+    const current = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
+    window.localStorage.setItem(storageKey, JSON.stringify({ ...current, ...patch }));
+  } catch {
+    // Keep the in-memory study session usable when storage is unavailable.
   }
 }
 
@@ -92,7 +163,7 @@ function VocabularyHome() {
   const [hydrated, setHydrated] = useState(false);
   const [now, setNow] = useState<Date | null>(null);
   const [activePage, setActivePage] = useState<Page>("study");
-  const [activeSlot, setActiveSlot] = useState<"morning" | "evening">("morning");
+  const [activeSlot, setActiveSlot] = useState<StudySlot>("morning");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [expandedSentences, setExpandedSentences] = useState<string[]>([]);
@@ -102,9 +173,17 @@ function VocabularyHome() {
   const [answers, setAnswers] = useState<QuizAnswer[]>([]);
   const [quizComplete, setQuizComplete] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<Event | null>(null);
+  const [reminderMessage, setReminderMessage] = useState("");
+  const notifiedSlotsRef = useRef<Record<string, boolean>>({});
+  const countedSlotsRef = useRef<Record<string, string[]>>({});
+  const appearanceCountsRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
-    setProgress(getStoredProgress());
+    const storedProgress = getStoredProgress();
+    setProgress(storedProgress);
+    notifiedSlotsRef.current = storedProgress.lastNotifiedSlot;
+    countedSlotsRef.current = storedProgress.countedSlots;
+    appearanceCountsRef.current = storedProgress.appearanceCounts;
     setHydrated(true);
     setNow(new Date());
     const updateClock = () => setNow(new Date());
@@ -128,8 +207,11 @@ function VocabularyHome() {
 
   const todayKey = now ? getLocalDateKey(now) : "";
   const todayWords = useMemo(
-    () => todayKey ? getWordsForDate(todayKey, progress.learnedIds) : null,
-    [todayKey, progress.learnedIds],
+    () => todayKey ? getWordsForDate(todayKey, {
+      appearanceCounts: progress.appearanceCounts,
+      dailyPlans: progress.dailyPlans,
+    }) : null,
+    [todayKey, progress.appearanceCounts, progress.dailyPlans],
   );
   const learnedVocabularyCount = new Set(
     progress.learnedIds.filter((id) => vocabulary.some((word) => word.id === id)),
@@ -137,7 +219,7 @@ function VocabularyHome() {
   const unlearnedCount = Math.max(0, vocabulary.length - learnedVocabularyCount);
   const isLowWords = unlearnedCount <= 10 && unlearnedCount > 0;
   const isAllLearned = unlearnedCount === 0;
-  const schedule = now ? getScheduleAccess(now, progress.previewMode) : { morning: false, evening: false, quiz: false };
+  const schedule = now ? getScheduleAccess(now, progress.previewMode) : { morning: false, afternoon: false, evening: false, quiz: false };
   const quizQuestions = useMemo(() => todayWords ? buildDailyQuiz(todayWords) : [], [todayWords]);
   const todayAttempts = progress.attempts.filter((attempt) => attempt.date === todayKey);
   const streak = todayKey ? calculateStreak(progress.attempts, todayKey) : 0;
@@ -145,9 +227,77 @@ function VocabularyHome() {
   const isNight = activePage === "quiz";
   const timeLabel = now ? new Intl.DateTimeFormat("en", { weekday: "long", month: "long", day: "numeric" }).format(now) : "Your daily practice";
   const displayMode = isNight ? "night" : activeSlot === "evening" && activePage === "study" ? "evening" : "morning";
+  const activeWordIndex: Record<StudySlot, 0 | 1 | 2> = { morning: 0, afternoon: 1, evening: 2 };
+  const activeWord = todayWords?.[activeWordIndex[activeSlot]];
   const filteredLearned = vocabulary.filter((word) =>
     progress.learnedIds.includes(word.id) && `${word.word} ${word.meaning} ${word.synonyms.join(" ")}`.toLowerCase().includes(searchTerm.trim().toLowerCase()),
   );
+
+  useEffect(() => {
+    if (!hydrated || !todayKey || !todayWords || progress.dailyPlans[todayKey]) return;
+    setProgress((current) => current.dailyPlans[todayKey] ? current : {
+      ...current,
+      dailyPlans: {
+        ...current.dailyPlans,
+        [todayKey]: [todayWords[0].id, todayWords[1].id, todayWords[2].id],
+      },
+    });
+  }, [hydrated, todayKey, todayWords, progress.dailyPlans]);
+
+  useEffect(() => {
+    if (!hydrated || !now || !todayKey || !todayWords || activePage !== "study" ||
+      !schedule[activeSlot] || !progress.dailyPlans[todayKey]) return;
+    const slotKey = `${todayKey}:${activeSlot}`;
+    const word = todayWords[activeWordIndex[activeSlot]];
+    if (!word) return;
+    if (progress.countedSlots[slotKey]?.includes(word.id) || countedSlotsRef.current[slotKey]?.includes(word.id)) return;
+    const appearanceCounts = {
+      ...appearanceCountsRef.current,
+      [word.id]: (appearanceCountsRef.current[word.id] ?? 0) + 1,
+    };
+    const countedSlots = { ...countedSlotsRef.current, [slotKey]: [word.id] };
+    countedSlotsRef.current = { ...countedSlotsRef.current, [slotKey]: [word.id] };
+    appearanceCountsRef.current = appearanceCounts;
+    persistProgressPatch({ appearanceCounts, countedSlots });
+    setProgress((current) => {
+      if (current.countedSlots[slotKey]?.includes(word.id)) return current;
+      return {
+        ...current,
+        appearanceCounts: {
+          ...current.appearanceCounts,
+          [word.id]: (current.appearanceCounts[word.id] ?? 0) + 1,
+        },
+        countedSlots: { ...current.countedSlots, [slotKey]: [word.id] },
+      };
+    });
+  }, [activePage, activeSlot, activeWordIndex, hydrated, now, progress.countedSlots, progress.dailyPlans, schedule, todayKey, todayWords]);
+
+  useEffect(() => {
+    if (!hydrated || !now || !todayKey || !progress.remindersEnabled ||
+      typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    const slots = [
+      ...Object.entries(studySlots).map(([id, slot]) => ({ id, label: slot.label, minute: slot.minute })),
+      { id: "quiz", label: "Night quiz", minute: quizMinute },
+    ];
+    const minuteOfDay = now.getHours() * 60 + now.getMinutes();
+    for (const slot of slots) {
+      const slotKey = `${todayKey}:${slot.id}`;
+      if (minuteOfDay < slot.minute || progress.lastNotifiedSlot[slotKey] || notifiedSlotsRef.current[slotKey]) continue;
+      notifiedSlotsRef.current = { ...notifiedSlotsRef.current, [slotKey]: true };
+      persistProgressPatch({ lastNotifiedSlot: notifiedSlotsRef.current });
+      setProgress((current) => ({
+        ...current,
+        lastNotifiedSlot: { ...current.lastNotifiedSlot, [slotKey]: true },
+      }));
+      try {
+        new Notification(`Word by Word · ${slot.label}`, {
+          body: slot.id === "quiz" ? "Your 9:00 PM night quiz is ready." : `Today's ${slot.label.toLowerCase()} is ready.`,
+        });
+      } catch {
+        setReminderMessage("A reminder could not be displayed. Check your browser notification settings.");
+      }
+    }
+  }, [hydrated, now, progress.lastNotifiedSlot, progress.remindersEnabled, todayKey]);
 
   function setLearned(wordId: string) {
     setProgress((current) => ({
@@ -156,6 +306,41 @@ function VocabularyHome() {
         ? current.learnedIds.filter((id) => id !== wordId)
         : [...current.learnedIds, wordId],
     }));
+  }
+
+  async function enableReminders() {
+    if (!("Notification" in window)) {
+      setReminderMessage("Browser notifications are not supported here. Reminders are off.");
+      return;
+    }
+    try {
+      const permission = Notification.permission === "default"
+        ? await Notification.requestPermission()
+        : Notification.permission;
+      if (permission !== "granted") {
+        setReminderMessage(permission === "denied"
+          ? "Notification permission was denied. Allow notifications in your browser settings to enable reminders."
+          : "Notification permission was not granted, so reminders remain off.");
+        return;
+      }
+      setProgress((current) => ({ ...current, remindersEnabled: true }));
+      setReminderMessage("Reminders are on while this app is open.");
+    } catch {
+      setReminderMessage("Notification permission could not be requested. Reminders remain off.");
+    }
+  }
+
+  function restartRotation() {
+    if (!window.confirm("Restart the word rotation? This clears appearance counts and saved daily plans, but keeps learned words, quiz history, and reminder settings.")) return;
+    setProgress((current) => ({
+      ...current,
+      appearanceCounts: {},
+      dailyPlans: {},
+      countedSlots: {},
+    }));
+    countedSlotsRef.current = {};
+    appearanceCountsRef.current = {};
+    notifiedSlotsRef.current = progress.lastNotifiedSlot;
   }
 
   function startQuiz() {
@@ -249,8 +434,8 @@ function VocabularyHome() {
           {activePage === "study" && (
             <section>
               <div className="flex flex-wrap items-end justify-between gap-4">
-                <div><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{timeLabel}</p><h1 className="mt-2 font-display text-3xl font-semibold sm:text-4xl">A little language, daily.</h1><p className="mt-2 text-sm text-muted-foreground">Two practical words. A clearer way to say what you mean.</p></div>
-                <div className="flex items-center gap-3 pb-1 text-xs text-muted-foreground"><span className="inline-flex items-center gap-1.5"><Sun className="size-4 text-primary" />6:00 AM</span><span className="h-4 w-px bg-border" /><span className="inline-flex items-center gap-1.5"><Moon className="size-4 text-editorial" />5:00 PM</span></div>
+                <div><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{timeLabel}</p><h1 className="mt-2 font-display text-3xl font-semibold sm:text-4xl">A little language, daily.</h1><p className="mt-2 text-sm text-muted-foreground">Three practical words. A clearer way to say what you mean.</p></div>
+                <div className="flex flex-wrap items-center gap-3 pb-1 text-xs text-muted-foreground">{Object.entries(studySlots).map(([id, slot]) => <span key={id} className="inline-flex items-center gap-1.5">{slot.time}</span>)}</div>
               </div>
               {isLowWords && (
                <div className="mt-5 flex items-center gap-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3.5 text-sm text-red-700 dark:text-red-300" role="alert">
@@ -272,22 +457,22 @@ function VocabularyHome() {
                 <span className="absolute bottom-3 right-4 flex items-center gap-1.5 text-xs font-medium text-foreground/80"><Sparkles className="size-3.5" />{vocabulary.length} useful words to explore</span>
               </div>
 
-              <div className="mt-6 flex gap-2 border-b border-border" role="tablist" aria-label="Today's word">
-                {(["morning", "evening"] as const).map((slot, index) => {
-                  const accessible = slot === "morning" ? schedule.morning : schedule.evening;
+              <div className="mt-6 flex gap-2 border-b border-border" role="tablist" aria-label="Today's words">
+                {(Object.keys(studySlots) as StudySlot[]).map((slot) => {
+                  const accessible = schedule[slot];
                   const selected = activeSlot === slot;
                   return <button key={slot} type="button" role="tab" aria-selected={selected} className={`relative flex min-w-0 items-center gap-2 px-3 py-3 text-sm font-medium transition-colors sm:px-4 ${selected ? "text-foreground" : "text-muted-foreground hover:text-foreground"}`} onClick={() => setActiveSlot(slot)}>
-                    {slot === "morning" ? <Sun className="size-4" /> : <Moon className="size-4" />}<span>{slot === "morning" ? "Morning word" : "Evening word"}</span><span className="hidden text-xs text-muted-foreground sm:inline">{slot === "morning" ? "6:00 AM" : "5:00 PM"}</span>{!accessible && <LockKeyhole className="size-3" />}{selected && <span className="absolute inset-x-3 bottom-[-1px] h-0.5 bg-primary sm:inset-x-4" />}
+                    {slot === "evening" ? <Moon className="size-4" /> : <Sun className="size-4" />}<span>{studySlots[slot].label}</span><span className="hidden text-xs text-muted-foreground sm:inline">{studySlots[slot].time}</span>{!accessible && <LockKeyhole className="size-3" />}{selected && <span className="absolute inset-x-3 bottom-[-1px] h-0.5 bg-primary sm:inset-x-4" />}
                   </button>;
                 })}
               </div>
               <div className="pt-5">
-                {!hydrated || !todayWords ? <div className="animate-pulse py-10 text-sm text-muted-foreground">Finding today's words…</div> : !(activeSlot === "morning" ? schedule.morning : schedule.evening) ? <LockedWord time={activeSlot === "morning" ? "6:00 AM" : "5:00 PM"} /> : <WordCard word={todayWords[activeSlot === "morning" ? 0 : 1]} slot={activeSlot} learned={progress.learnedIds.includes(todayWords[activeSlot === "morning" ? 0 : 1].id)} expanded={expandedSentences.includes(todayWords[activeSlot === "morning" ? 0 : 1].id)} onSpeak={speak} onLearn={() => setLearned(todayWords[activeSlot === "morning" ? 0 : 1].id)} onExpand={() => setExpandedSentences((current) => current.includes(todayWords[activeSlot === "morning" ? 0 : 1].id) ? current.filter((id) => id !== todayWords[activeSlot === "morning" ? 0 : 1].id) : [...current, todayWords[activeSlot === "morning" ? 0 : 1].id])} />}
+                {!hydrated || !todayWords || !activeWord ? <div className="animate-pulse py-10 text-sm text-muted-foreground">Finding today's words…</div> : !schedule[activeSlot] ? <LockedWord time={studySlots[activeSlot].time} /> : <WordCard word={activeWord} slot={activeSlot} appearanceCount={progress.appearanceCounts[activeWord.id] ?? 0} learned={progress.learnedIds.includes(activeWord.id)} expanded={expandedSentences.includes(activeWord.id)} onSpeak={speak} onLearn={() => setLearned(activeWord.id)} onExpand={() => setExpandedSentences((current) => current.includes(activeWord.id) ? current.filter((id) => id !== activeWord.id) : [...current, activeWord.id])} />}
               </div>
 
               <section className="mt-8 border-t border-border pt-6">
-                <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">After 8:30 PM</p><h2 className="mt-1 font-display text-xl font-semibold">A gentle evening review</h2><p className="mt-1.5 max-w-md text-sm text-muted-foreground">Revisit today's two words with a short quiz that helps them stick.</p></div><Moon className="mt-2 size-5 shrink-0 text-editorial" /></div>
-                <Button className="mt-4" onClick={() => { setActivePage("quiz"); }} disabled={!schedule.quiz}>{schedule.quiz ? <>Begin today's quiz <ArrowRight /></> : <>Available at 8:30 PM <LockKeyhole /></>}</Button>
+                <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">After 9:00 PM</p><h2 className="mt-1 font-display text-xl font-semibold">A gentle night review</h2><p className="mt-1.5 max-w-md text-sm text-muted-foreground">Revisit today's three words with a 12-question quiz that helps them stick.</p></div><Moon className="mt-2 size-5 shrink-0 text-editorial" /></div>
+                <Button className="mt-4" onClick={() => { setActivePage("quiz"); }} disabled={!schedule.quiz}>{schedule.quiz ? <>Begin tonight's quiz <ArrowRight /></> : <>Available at 9:00 PM <LockKeyhole /></>}</Button>
                 {todayAttempts.length > 0 && <span className="ml-3 text-xs text-muted-foreground">{todayAttempts[todayAttempts.length - 1]?.score}/{todayAttempts[todayAttempts.length - 1]?.total} last score</span>}
               </section>
             </section>
@@ -295,8 +480,8 @@ function VocabularyHome() {
 
           {activePage === "quiz" && (
             <section className="quiz-page">
-              {!schedule.quiz && <div className="mb-5 flex items-center gap-3 border border-night-line bg-night-panel p-4 text-sm text-night-ink"><LockKeyhole className="size-4 shrink-0 text-editorial" /><span>Tonight's quiz opens at 8:30 PM.</span><Button variant="outline" size="sm" className="ml-auto shrink-0" onClick={() => setSettingsOpen(true)}>Preview settings</Button></div>}
-              {!quizStarted ? <QuizIntro count={todayWords ? todayWords.length : 2} attempts={todayAttempts} onStart={startQuiz} disabled={!schedule.quiz || !todayWords} /> : quizComplete ? <QuizResults score={answers.filter((answer) => answer.correct).length} questions={quizQuestions} answers={answers} onRestart={startQuiz} onArchive={() => setActivePage("archive")} /> : currentQuestion ? <QuizQuestionView question={currentQuestion} index={questionIndex} total={quizQuestions.length} selected={selectedChoice} checked={selectedChoice?.startsWith("__checked__") === true} answer={answers.at(-1)} onSelect={setSelectedChoice} onCheck={submitAnswer} onContinue={continueQuiz} onLeave={() => setActivePage("study")} /> : null}
+              {!schedule.quiz && <div className="mb-5 flex items-center gap-3 border border-night-line bg-night-panel p-4 text-sm text-night-ink"><LockKeyhole className="size-4 shrink-0 text-editorial" /><span>Tonight's quiz opens at 9:00 PM.</span><Button variant="outline" size="sm" className="ml-auto shrink-0" onClick={() => setSettingsOpen(true)}>Preview settings</Button></div>}
+              {!quizStarted ? <QuizIntro count={todayWords ? todayWords.length : 3} attempts={todayAttempts} onStart={startQuiz} disabled={!schedule.quiz || !todayWords} /> : quizComplete ? <QuizResults score={answers.filter((answer) => answer.correct).length} questions={quizQuestions} answers={answers} onRestart={startQuiz} onArchive={() => setActivePage("archive")} /> : currentQuestion ? <QuizQuestionView question={currentQuestion} index={questionIndex} total={quizQuestions.length} selected={selectedChoice} checked={selectedChoice?.startsWith("__checked__") === true} answer={answers.at(-1)} onSelect={setSelectedChoice} onCheck={submitAnswer} onContinue={continueQuiz} onLeave={() => setActivePage("study")} /> : null}
             </section>
           )}
 
@@ -305,7 +490,7 @@ function VocabularyHome() {
               <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Your growing collection</p><h1 className="mt-2 font-display text-3xl font-semibold">Words to keep.</h1><p className="mt-2 text-sm text-muted-foreground">Words you learned are collected here, ready whenever you are.</p>
               <div className="relative mt-6 max-w-lg"><Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input aria-label="Search learned words" placeholder="Search words or meanings" className="pl-9" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} /></div>
               <div className="mt-6 space-y-0 divide-y divide-border border-y border-border">
-                {filteredLearned.length === 0 ? <div className="py-12 text-center"><BookOpen className="mx-auto size-6 text-muted-foreground" /><p className="mt-3 text-sm font-medium">{progress.learnedIds.length ? "No words found" : "Your first learned word starts today."}</p><p className="mt-1 text-xs text-muted-foreground">{progress.learnedIds.length ? "Try a different search." : "Mark a word as learned after studying it or completing a quiz."}</p><Button variant="outline" size="sm" className="mt-4" onClick={() => setActivePage("study")}>Back to today's words</Button></div> : filteredLearned.map((word) => <ArchiveEntry key={word.id} word={word} onRemove={() => setLearned(word.id)} onSpeak={speak} />)}
+                {filteredLearned.length === 0 ? <div className="py-12 text-center"><BookOpen className="mx-auto size-6 text-muted-foreground" /><p className="mt-3 text-sm font-medium">{progress.learnedIds.length ? "No words found" : "Your first learned word starts today."}</p><p className="mt-1 text-xs text-muted-foreground">{progress.learnedIds.length ? "Try a different search." : "Mark a word as learned after studying it or completing a quiz."}</p><Button variant="outline" size="sm" className="mt-4" onClick={() => setActivePage("study")}>Back to today's words</Button></div> : filteredLearned.map((word) => <ArchiveEntry key={word.id} word={word} appearanceCount={progress.appearanceCounts[word.id] ?? 0} onRemove={() => setLearned(word.id)} onSpeak={speak} />)}
               </div>
               <section className="mt-8 border-t border-border pt-6"><div className="flex items-center gap-2"><History className="size-4 text-muted-foreground" /><h2 className="font-display text-lg font-semibold">Past quizzes</h2></div>{progress.attempts.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">Completed reviews and scores will appear here.</p> : <ul className="mt-3 space-y-2">{[...progress.attempts].reverse().map((attempt) => <li key={attempt.id} className="flex items-center justify-between border-b border-border/70 py-3 text-sm"><span>{new Date(`${attempt.date}T12:00:00`).toLocaleDateString("en", { weekday: "short", month: "short", day: "numeric" })}</span><span className="font-medium">{attempt.score} / {attempt.total}</span></li>)}</ul>}</section>
             </section>
@@ -317,8 +502,18 @@ function VocabularyHome() {
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle className="font-display text-2xl">Your study settings</DialogTitle><DialogDescription>Make your daily practice fit your schedule.</DialogDescription></DialogHeader>
           <div className="space-y-5 pt-2">
-            <div className="flex items-center justify-between gap-5"><div><Label htmlFor="preview-mode" className="text-sm font-semibold">Unlock all words and quizzes</Label><p className="mt-1 text-xs leading-5 text-muted-foreground">Preview the evening word and quiz at any time.</p></div><Switch id="preview-mode" checked={progress.previewMode} onCheckedChange={(enabled) => setProgress((current) => ({ ...current, previewMode: enabled }))} aria-label="Unlock all words and quizzes" /></div>
-            <div className="border-t border-border pt-4"><p className="text-sm font-semibold">Daily study times</p><div className="mt-2 flex gap-4 text-xs text-muted-foreground"><span>Morning · 6:00 AM</span><span>Evening · 5:00 PM</span><span>Quiz · 8:30 PM</span></div></div>
+            <div className="flex items-center justify-between gap-5"><div><Label htmlFor="preview-mode" className="text-sm font-semibold">Unlock all words and quizzes</Label><p className="mt-1 text-xs leading-5 text-muted-foreground">Preview all three words and the night quiz at any time.</p></div><Switch id="preview-mode" checked={progress.previewMode} onCheckedChange={(enabled) => setProgress((current) => ({ ...current, previewMode: enabled }))} aria-label="Unlock all words and quizzes" /></div>
+            <div className="border-t border-border pt-4"><p className="text-sm font-semibold">Daily study times</p><div className="mt-2 flex flex-wrap gap-x-4 gap-y-2 text-xs text-muted-foreground"><span>Morning · 8:00 AM</span><span>Afternoon · 2:00 PM</span><span>Evening · 7:30 PM</span><span>Night quiz · 9:00 PM</span></div></div>
+            <div className="flex items-center justify-between gap-5 border-t border-border pt-4"><div><Label htmlFor="study-reminders" className="text-sm font-semibold">Study reminders</Label><p className="mt-1 text-xs leading-5 text-muted-foreground">Get a browser notification when each daily slot opens.</p></div><Switch id="study-reminders" checked={progress.remindersEnabled} onCheckedChange={(enabled) => {
+              if (enabled) void enableReminders();
+              else {
+                setProgress((current) => ({ ...current, remindersEnabled: false }));
+                setReminderMessage("Reminders are off.");
+              }
+            }} aria-label="Enable study reminders" /></div>
+            {reminderMessage && <p className="text-xs leading-5 text-muted-foreground" role="status">{reminderMessage}</p>}
+            <p className="text-xs leading-5 text-muted-foreground">Browser reminders work while this app is open. Closed-app push notifications are not wired to Firebase yet; they require web-push keys and a scheduled server sender.</p>
+            <div className="border-t border-border pt-4"><p className="text-sm font-semibold">Restart rotation</p><p className="mt-1 text-xs leading-5 text-muted-foreground">Clears appearance counts and saved daily plans only; learned words, quiz history, and reminders stay unchanged.</p><Button variant="outline" size="sm" className="mt-3" onClick={restartRotation}>Restart rotation</Button></div>
             {installPrompt && <Button className="w-full" onClick={promptInstall}><BookOpen /> Add to your home screen</Button>}
           </div>
         </DialogContent>
@@ -333,9 +528,10 @@ function LockedWord({ time }: { time: string }) {
   return <div className="flex min-h-36 items-center gap-4 border-y border-border py-6 text-muted-foreground"><span className="grid size-10 shrink-0 place-items-center rounded-full bg-secondary"><LockKeyhole className="size-4" /></span><div><p className="font-medium text-foreground">A new word is on its way.</p><p className="mt-1 text-sm">Come back at {time}, or turn on preview mode in settings.</p></div></div>;
 }
 
-function WordCard({ word, slot, learned, expanded, onSpeak, onLearn, onExpand }: {
+function WordCard({ word, slot, appearanceCount, learned, expanded, onSpeak, onLearn, onExpand }: {
   word: VocabularyWord;
-  slot: "morning" | "evening";
+  slot: StudySlot;
+  appearanceCount: number;
   learned: boolean;
   expanded: boolean;
   onSpeak: (word: string) => void;
@@ -344,7 +540,7 @@ function WordCard({ word, slot, learned, expanded, onSpeak, onLearn, onExpand }:
 }) {
   return <article className="word-arrive" aria-label={`${slot} vocabulary word`}>
     <div className="flex flex-wrap items-start justify-between gap-4">
-      <div><div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"><span>{slot === "morning" ? "Your morning word" : "Your evening word"}</span><span className="size-1 rounded-full bg-editorial" aria-hidden="true" /><span>{word.partOfSpeech}</span></div><div className="mt-2 flex flex-wrap items-center gap-3"><h2 className="font-display text-5xl font-semibold leading-[1.1] sm:text-6xl">{word.word}</h2><Button variant="ghost" size="icon" title={`Hear ${word.word} pronounced`} aria-label={`Hear ${word.word} pronounced`} onClick={() => onSpeak(word.word)}><Volume2 className="size-5" /></Button></div><p className="mt-2 flex items-center gap-2 text-sm text-muted-foreground"><span>{word.phonetic}</span><span aria-hidden="true">·</span><span>English pronunciation</span></p></div>
+      <div><div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground"><span>Your {slot} word</span><span className="size-1 rounded-full bg-editorial" aria-hidden="true" /><span>{word.partOfSpeech}</span></div><div className="mt-2 flex flex-wrap items-center gap-3"><h2 className="font-display text-5xl font-semibold leading-[1.1] sm:text-6xl">{word.word}</h2><Button variant="ghost" size="icon" title={`Hear ${word.word} pronounced`} aria-label={`Hear ${word.word} pronounced`} onClick={() => onSpeak(word.word)}><Volume2 className="size-5" /></Button></div><p className="mt-2 flex items-center gap-2 text-sm text-muted-foreground"><span>{word.phonetic}</span><span aria-hidden="true">·</span><span>English pronunciation</span></p></div>
       <Button variant={learned ? "secondary" : "outline"} size="sm" className="shrink-0" onClick={onLearn}>{learned ? <><Check /> Learned</> : <><BookOpen /> Mark learned</>}</Button>
     </div>
 
@@ -355,7 +551,7 @@ function WordCard({ word, slot, learned, expanded, onSpeak, onLearn, onExpand }:
       <Button variant="ghost" size="sm" className="mt-2 -ml-2 text-primary" aria-expanded={expanded} onClick={onExpand}>{expanded ? <>Fewer examples <ChevronDown className="rotate-180" /></> : <>Show more sentences <ArrowRight /></>}</Button>
       {expanded && <div className="mt-3 space-y-3 border-t border-border pt-4 word-arrive">{word.examples.slice(1).map((example, index) => <div key={example} className="grid gap-1 sm:grid-cols-[100px_1fr]"><span className="pt-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{["Everyday", "At work", "In writing"][index]}</span><p className="text-sm leading-6 text-foreground">“{example}”</p></div>)}</div>}
     </div>
-    <div className="mt-5 flex items-center gap-2 text-xs text-muted-foreground"><Headphones className="size-3.5" />Listen and say it aloud to help it stick.</div>
+    <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground"><span className="flex items-center gap-2"><Headphones className="size-3.5" />Listen and say it aloud to help it stick.</span><span>Seen {appearanceCount} {appearanceCount === 1 ? "time" : "times"}</span></div>
   </article>;
 }
 
@@ -367,10 +563,10 @@ function QuizIntro({ count, attempts, onStart, disabled }: { count: number; atte
   return <div className="quiz-intro-panel">
     <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-night-muted"><Moon className="size-4" />A moment to remember</p>
     <h1 className="mt-3 font-display text-4xl font-semibold leading-tight text-night-ink sm:text-5xl">Let today’s words settle in.</h1>
-    <p className="mt-3 max-w-lg text-sm leading-6 text-night-muted">A calm, eight-question check-in on the words you met today. Take your time.</p>
-    <div className="mt-7 flex flex-wrap gap-x-7 gap-y-3 border-y border-night-line py-4 text-sm text-night-muted"><span><strong className="text-night-ink">{count}</strong> words to revisit</span><span><strong className="text-night-ink">8</strong> gentle questions</span><span><strong className="text-night-ink">No timer</strong></span></div>
-    <Button className="mt-6" onClick={onStart} disabled={disabled}>Begin evening review <ArrowRight /></Button>
-    {disabled && <p className="mt-3 text-xs text-night-muted">The review opens at 8:30 PM. You can unlock it in settings.</p>}
+    <p className="mt-3 max-w-lg text-sm leading-6 text-night-muted">A calm, 12-question check-in on the three words you met today. Take your time.</p>
+    <div className="mt-7 flex flex-wrap gap-x-7 gap-y-3 border-y border-night-line py-4 text-sm text-night-muted"><span><strong className="text-night-ink">{count}</strong> words to revisit</span><span><strong className="text-night-ink">12</strong> gentle questions</span><span><strong className="text-night-ink">No timer</strong></span></div>
+    <Button className="mt-6" onClick={onStart} disabled={disabled}>Begin night review <ArrowRight /></Button>
+    {disabled && <p className="mt-3 text-xs text-night-muted">The review opens at 9:00 PM. You can unlock it in settings.</p>}
     {attempts.length > 0 && <p className="mt-5 text-sm text-night-muted">Today's best: <span className="font-semibold text-night-ink">{Math.max(...attempts.map((attempt) => attempt.score))} / {attempts[0]?.total}</span></p>}
   </div>;
 }
@@ -425,10 +621,10 @@ function QuizResults({ score, questions, answers, onRestart, onArchive }: {
   </div>;
 }
 
-function ArchiveEntry({ word, onRemove, onSpeak }: { word: VocabularyWord; onRemove: () => void; onSpeak: (word: string) => void }) {
+function ArchiveEntry({ word, appearanceCount, onRemove, onSpeak }: { word: VocabularyWord; appearanceCount: number; onRemove: () => void; onSpeak: (word: string) => void }) {
   const [open, setOpen] = useState(false);
   return <article className="py-4">
-    <div className="flex items-start justify-between gap-4"><div className="min-w-0"><div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><h2 className="font-display text-xl font-semibold">{word.word}</h2><span className="text-xs italic text-muted-foreground">{word.phonetic}</span><span className="text-[10px] uppercase tracking-wider text-muted-foreground">{word.partOfSpeech}</span></div><p className="mt-1 text-sm leading-6">{word.meaning}</p></div><div className="flex shrink-0 items-center gap-1"><Button variant="ghost" size="icon" title={`Hear ${word.word}`} aria-label={`Hear ${word.word}`} onClick={() => onSpeak(word.word)}><Volume2 /></Button><Button variant="ghost" size="icon" title="Remove from learned words" aria-label={`Remove ${word.word} from learned words`} onClick={onRemove}><X /></Button></div></div>
+    <div className="flex items-start justify-between gap-4"><div className="min-w-0"><div className="flex flex-wrap items-baseline gap-x-2 gap-y-1"><h2 className="font-display text-xl font-semibold">{word.word}</h2><span className="text-xs italic text-muted-foreground">{word.phonetic}</span><span className="text-[10px] uppercase tracking-wider text-muted-foreground">{word.partOfSpeech}</span></div><p className="mt-1 text-sm leading-6">{word.meaning}</p><p className="mt-1 text-xs text-muted-foreground">Seen {appearanceCount} {appearanceCount === 1 ? "time" : "times"}</p></div><div className="flex shrink-0 items-center gap-1"><Button variant="ghost" size="icon" title={`Hear ${word.word}`} aria-label={`Hear ${word.word}`} onClick={() => onSpeak(word.word)}><Volume2 /></Button><Button variant="ghost" size="icon" title="Remove from learned words" aria-label={`Remove ${word.word} from learned words`} onClick={onRemove}><X /></Button></div></div>
     <Button variant="ghost" size="sm" className="mt-1 -ml-2 text-muted-foreground" aria-expanded={open} onClick={() => setOpen((current) => !current)}>{open ? "Hide details" : "Synonyms, antonyms & examples"}<ChevronDown className={open ? "rotate-180" : ""} /></Button>
     {open && <div className="space-y-3 pt-2"><WordRelation label="Similar" terms={word.synonyms} /><WordRelation label="Opposite" terms={word.antonyms} />{word.examples.map((example) => <p key={example} className="border-l border-editorial pl-3 text-sm leading-5 text-muted-foreground">“{example}”</p>)}</div>}
   </article>;

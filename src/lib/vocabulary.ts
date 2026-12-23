@@ -415,22 +415,112 @@ export const vocabulary: VocabularyWord[] = [
   { id: "zest", word: "zest", phonetic: "/zest/", partOfSpeech: "noun", meaning: "Great enthusiasm and energy.", synonyms: ["enthusiasm", "gusto"], antonyms: ["apathy", "boredom"], examples: ["She tackled the day with zest.", "He has a real zest for life.", "A little zest makes any hobby fun.", "They sang with zest."] },
 ];
 
-/** The local calendar day chooses a stable pair; mastered words are removed when enough remain. */
-export function getWordsForDate(dateKey: string, learnedIds: string[] = []): [VocabularyWord, VocabularyWord] {
+export type DailyWordIds = [string, string, string];
+export type DailyRotationState = {
+  appearanceCounts: Record<string, number>;
+  dailyPlans: Record<string, DailyWordIds>;
+};
+
+/** Reuses a saved local-day plan, otherwise favors least-seen words and varied initials. */
+export function getWordsForDate(
+  dateKey: string,
+  rotation: DailyRotationState = { appearanceCounts: {}, dailyPlans: {} },
+): [VocabularyWord, VocabularyWord, VocabularyWord] {
   const [year, month, day] = dateKey.split("-").map(Number);
-  if (year === undefined || month === undefined || day === undefined) {
+  if (
+    year === undefined ||
+    month === undefined ||
+    day === undefined ||
+    !Number.isFinite(Date.UTC(year, month - 1, day))
+  ) {
     throw new Error("The date key is invalid.");
   }
-  const learned = new Set(learnedIds);
-  const available = vocabulary.filter((word) => !learned.has(word.id));
-  const pool = available.length >= 2 ? available : vocabulary;
+
+  const wordsById = new Map(vocabulary.map((word) => [word.id, word]));
+  const savedPlan = rotation.dailyPlans[dateKey];
+  if (savedPlan && savedPlan.length === 3 && new Set(savedPlan).size === 3) {
+    const first = wordsById.get(savedPlan[0]);
+    const second = wordsById.get(savedPlan[1]);
+    const third = wordsById.get(savedPlan[2]);
+    if (
+      first &&
+      second &&
+      third &&
+      new Set([
+        first.word[0]?.toLocaleLowerCase(),
+        second.word[0]?.toLocaleLowerCase(),
+        third.word[0]?.toLocaleLowerCase(),
+      ]).size === 3
+    ) {
+      return [first, second, third];
+    }
+  }
+
+  const priorPlans = Object.entries(rotation.dailyPlans).filter(([key]) => key < dateKey);
+  const priorDate = priorPlans
+    .map(([key]) => key)
+    .sort()
+    .at(-1);
+  const priorPlan = priorDate ? rotation.dailyPlans[priorDate] : undefined;
+  const assignedIds = new Set(priorPlans.flatMap(([, plan]) => plan));
+  const priorLetters = new Set(
+    priorPlan
+      ?.map((id) => wordsById.get(id)?.word.charAt(0).toLocaleLowerCase())
+      .filter((letter): letter is string => Boolean(letter)) ?? [],
+  );
   const dayNumber = Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
-  const firstIndex = ((dayNumber * 2) % pool.length + pool.length) % pool.length;
-  const secondIndex = (firstIndex + 1) % pool.length;
-  const first = pool[firstIndex];
-  const second = pool[secondIndex];
-  if (!first || !second || first.id === second.id) throw new Error("The daily word pair is unavailable.");
-  return [first, second];
+  const selected: VocabularyWord[] = [];
+  const selectedLetters = new Set<string>();
+
+  while (selected.length < 3) {
+    const candidates = vocabulary.filter(
+      (word) => !selectedLetters.has(word.word.charAt(0).toLocaleLowerCase()),
+    );
+    const lowestCount = Math.min(
+      ...candidates.map((word) => rotation.appearanceCounts[word.id] ?? 0),
+    );
+    const lowestCountCandidates = candidates.filter(
+      (word) => (rotation.appearanceCounts[word.id] ?? 0) === lowestCount,
+    );
+    const letterPopulation = new Map<string, number>();
+    for (const word of lowestCountCandidates) {
+      const letter = word.word.charAt(0).toLocaleLowerCase();
+      letterPopulation.set(letter, (letterPopulation.get(letter) ?? 0) + 1);
+    }
+    candidates.sort((left, right) => {
+      const countDifference =
+        (rotation.appearanceCounts[left.id] ?? 0) - (rotation.appearanceCounts[right.id] ?? 0);
+      if (countDifference !== 0) return countDifference;
+      const assignedDifference =
+        Number(assignedIds.has(left.id)) - Number(assignedIds.has(right.id));
+      if (assignedDifference !== 0) return assignedDifference;
+      const leftLetter = left.word.charAt(0).toLocaleLowerCase();
+      const rightLetter = right.word.charAt(0).toLocaleLowerCase();
+      const priorDifference =
+        Number(priorLetters.has(leftLetter)) - Number(priorLetters.has(rightLetter));
+      if (priorDifference !== 0) return priorDifference;
+      const populationDifference =
+        (letterPopulation.get(rightLetter) ?? 0) - (letterPopulation.get(leftLetter) ?? 0);
+      if (populationDifference !== 0) return populationDifference;
+      const leftHash = hashWord(`${dateKey}:${left.id}:${dayNumber}`);
+      const rightHash = hashWord(`${dateKey}:${right.id}:${dayNumber}`);
+      return leftHash - rightHash;
+    });
+    const nextWord = candidates[0];
+    if (!nextWord) throw new Error("Three words with distinct starting letters are unavailable.");
+    selected.push(nextWord);
+    selectedLetters.add(nextWord.word.charAt(0).toLocaleLowerCase());
+  }
+
+  const [first, second, third] = selected;
+  if (!first || !second || !third) throw new Error("The daily word group is incomplete.");
+  return [first, second, third];
+}
+
+function hashWord(value: string) {
+  let hash = 0;
+  for (const character of value) hash = (hash * 31 + character.charCodeAt(0)) | 0;
+  return hash >>> 0;
 }
 
 export function getLocalDateKey(date: Date): string {
@@ -443,9 +533,10 @@ export function getLocalDateKey(date: Date): string {
 export function getScheduleAccess(date: Date, previewMode: boolean) {
   const minuteOfDay = date.getHours() * 60 + date.getMinutes();
   return {
-    morning: previewMode || minuteOfDay >= 6 * 60,
-    evening: previewMode || minuteOfDay >= 17 * 60,
-    quiz: previewMode || minuteOfDay >= 20 * 60 + 30,
+    morning: previewMode || minuteOfDay >= 8 * 60,
+    afternoon: previewMode || minuteOfDay >= 14 * 60,
+    evening: previewMode || minuteOfDay >= 19 * 60 + 30,
+    quiz: previewMode || minuteOfDay >= 21 * 60,
   };
 }
 
@@ -459,49 +550,70 @@ export type QuizQuestion = {
   explanation: string;
 };
 
-export function buildDailyQuiz(words: [VocabularyWord, VocabularyWord]): QuizQuestion[] {
+export function buildDailyQuiz(
+  words: [VocabularyWord, VocabularyWord, VocabularyWord],
+): QuizQuestion[] {
   const questionTypes: QuizQuestion["type"][] = ["Synonym", "Antonym", "Meaning", "Sentence usage"];
-  return words.flatMap((word, wordIndex) => questionTypes.map((type, typeIndex) => {
-    const otherWord = words[1 - wordIndex];
-    if (!otherWord) throw new Error("The daily quiz word pair is incomplete.");
-    const start = (wordIndex * 17 + typeIndex * 11 + 3) % vocabulary.length;
-    const distractor = vocabulary[(start + (start === 0 ? 1 : 0)) % vocabulary.length];
-    const secondDistractor = vocabulary[(start + 7) % vocabulary.length];
-    let answer = "";
-    let choices: string[] = [];
-    let prompt = "";
-    let explanation = "";
+  return words.flatMap((word, wordIndex) =>
+    questionTypes.map((type, typeIndex) => {
+      const otherWord = words.find((candidate) => candidate.id !== word.id);
+      if (!otherWord) throw new Error("The daily quiz word group is incomplete.");
+      const start = (wordIndex * 17 + typeIndex * 11 + 3) % vocabulary.length;
+      const distractor = vocabulary[(start + (start === 0 ? 1 : 0)) % vocabulary.length];
+      const secondDistractor = vocabulary[(start + 7) % vocabulary.length];
+      let answer = "";
+      let choices: string[] = [];
+      let prompt = "";
+      let explanation = "";
 
-    if (type === "Synonym") {
-      answer = word.synonyms[0];
-      choices = [answer, word.antonyms[0], otherWord.word, distractor?.word ?? "other"];
-      prompt = `Which word is a synonym for “${word.word}”?`;
-      explanation = `“${answer}” is a synonym because it has a similar meaning to ${word.word}.`;
-    } else if (type === "Antonym") {
-      answer = word.antonyms[0];
-      choices = [answer, word.synonyms[0], otherWord.word, secondDistractor?.word ?? "other"];
-      prompt = `Which word is an antonym (opposite) of “${word.word}”?`;
-      explanation = `“${answer}” is an antonym: it expresses an opposite idea to ${word.word}.`;
-    } else if (type === "Meaning") {
-      answer = word.meaning;
-      choices = [answer, otherWord.meaning, distractor?.meaning ?? "A different idea.", secondDistractor?.meaning ?? "Another idea."];
-      prompt = `What is the correct meaning of “${word.word}”?`;
-      explanation = `“${word.word}” means ${word.meaning.charAt(0).toLowerCase()}${word.meaning.slice(1)}`;
-    } else {
-      answer = word.examples[0];
-      choices = [answer, otherWord.examples[0], distractor?.examples[0] ?? "A different example.", secondDistractor?.examples[0] ?? "Another example."];
-      prompt = `Which sentence uses “${word.word}” correctly?`;
-      explanation = `“${answer}” uses ${word.word} naturally and correctly.`;
-    }
+      if (type === "Synonym") {
+        answer = word.synonyms[0];
+        choices = [answer, word.antonyms[0], otherWord.word, distractor?.word ?? "other"];
+        prompt = `Which word is a synonym for “${word.word}”?`;
+        explanation = `“${answer}” is a synonym because it has a similar meaning to ${word.word}.`;
+      } else if (type === "Antonym") {
+        answer = word.antonyms[0];
+        choices = [answer, word.synonyms[0], otherWord.word, secondDistractor?.word ?? "other"];
+        prompt = `Which word is an antonym (opposite) of “${word.word}”?`;
+        explanation = `“${answer}” is an antonym: it expresses an opposite idea to ${word.word}.`;
+      } else if (type === "Meaning") {
+        answer = word.meaning;
+        choices = [
+          answer,
+          otherWord.meaning,
+          distractor?.meaning ?? "A different idea.",
+          secondDistractor?.meaning ?? "Another idea.",
+        ];
+        prompt = `What is the correct meaning of “${word.word}”?`;
+        explanation = `“${word.word}” means ${word.meaning.charAt(0).toLowerCase()}${word.meaning.slice(1)}`;
+      } else {
+        answer = word.examples[0];
+        choices = [
+          answer,
+          otherWord.examples[0],
+          distractor?.examples[0] ?? "A different example.",
+          secondDistractor?.examples[0] ?? "Another example.",
+        ];
+        prompt = `Which sentence uses “${word.word}” correctly?`;
+        explanation = `“${answer}” uses ${word.word} naturally and correctly.`;
+      }
 
-    const filler = type === "Meaning"
-      ? vocabulary.map((item) => item.meaning)
-      : type === "Sentence usage"
-        ? vocabulary.map((item) => item.examples[0])
-        : vocabulary.map((item) => item.word);
-    choices = [...new Set([answer, ...choices.filter((choice) => choice !== answer), ...filler.filter((choice) => choice !== answer)])].slice(0, 4);
-    const shift = (wordIndex * 3 + typeIndex) % choices.length;
-    choices = [...choices.slice(shift), ...choices.slice(0, shift)];
-    return { wordId: word.id, word: word.word, type, prompt, choices, answer, explanation };
-  }));
+      const filler =
+        type === "Meaning"
+          ? vocabulary.map((item) => item.meaning)
+          : type === "Sentence usage"
+            ? vocabulary.map((item) => item.examples[0])
+            : vocabulary.map((item) => item.word);
+      choices = [
+        ...new Set([
+          answer,
+          ...choices.filter((choice) => choice !== answer),
+          ...filler.filter((choice) => choice !== answer),
+        ]),
+      ].slice(0, 4);
+      const shift = (wordIndex * 3 + typeIndex) % choices.length;
+      choices = [...choices.slice(shift), ...choices.slice(0, shift)];
+      return { wordId: word.id, word: word.word, type, prompt, choices, answer, explanation };
+    }),
+  );
 }

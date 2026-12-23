@@ -223,6 +223,23 @@ html, body, #root {
   padding: 1.5rem;
 }
 
+[data-mode="evening"] {
+  --background: oklch(0.95 0.035 74);
+  --foreground: oklch(0.3 0.055 47);
+  --card: oklch(0.985 0.018 77);
+  --card-foreground: oklch(0.3 0.055 47);
+  --popover: oklch(0.985 0.018 77);
+  --popover-foreground: oklch(0.3 0.055 47);
+  --secondary: oklch(0.9 0.045 75);
+  --secondary-foreground: oklch(0.34 0.065 48);
+  --muted: oklch(0.92 0.03 75);
+  --muted-foreground: oklch(0.51 0.045 51);
+  --border: oklch(0.86 0.04 74);
+  --input: oklch(0.89 0.035 74);
+  background: var(--background);
+  color: var(--foreground);
+}
+
 [data-mode="night"] {
   background: var(--night);
   color: var(--night-ink);
