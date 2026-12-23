@@ -1,6 +1,6 @@
-# Screenshot Match
+# Daily Vocabritual
 
-Implement exactly the screenshot and nothing else
+Build a daily English vocabulary ritual with scheduled word study and a night quiz.
 
 This project was built with [Lovable](https://lovable.dev).
 
